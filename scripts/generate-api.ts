@@ -1,5 +1,5 @@
 /**
- * 公開API生成スクリプト (GitHub Actions から毎時実行)
+ * 公開API生成スクリプト (GitHub Actions から定期実行)
  *
  * 47都道府県庁所在地の予報を取得し、アプリと同じロジック
  * (コンセンサス予報 / 頭痛リスク / 傘予報) で計算した結果を
@@ -313,7 +313,7 @@ async function main() {
     name: 'TenkiTracker Public API',
     description:
       '47都道府県庁所在地の天気コンセンサス予報・頭痛リスク予測・傘予報。' +
-      'キー不要・CORS対応。毎時更新 (GitHub Actions)。',
+      'キー不要・CORS対応。GitHub Actions で定期更新 (通常1〜5時間間隔、鮮度は meta.generatedAt を参照)。',
     docs: DOCS_URL,
     endpoints: {
       index: `${BASE_URL}/index.json`,

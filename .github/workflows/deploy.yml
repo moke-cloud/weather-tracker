@@ -5,8 +5,10 @@ on:
     branches: [main]
   workflow_dispatch:
   schedule:
-    # 毎時7分: 公開API (api/v1/*.json) のデータを更新して再デプロイ
-    - cron: '7 * * * *'
+    # 毎時23分: 公開API (api/v1/*.json) のデータを更新して再デプロイ。
+    # 毎時0分前後は GitHub Actions の高負荷帯で schedule が遅延・間引きされやすいため分をずらしている
+    # (それでも実績は1日6〜7回程度。schedule はベストエフォート)。
+    - cron: '23 * * * *'
 
 permissions:
   contents: read
@@ -21,19 +23,21 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: '20'
           cache: npm
       - run: npm ci
+      # コード変更のない定期実行ではテストを省略して実行時間を短縮する
       - run: npm test
+        if: github.event_name != 'schedule'
       - run: npm run build
       # 公開API生成は dist を空にする vite build の後に実行する
       - run: npm run build:api
         env:
           TZ: Asia/Tokyo
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/upload-pages-artifact@v5
         with:
           path: dist
 
@@ -44,5 +48,21 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - uses: actions/deploy-pages@v4
+      - uses: actions/deploy-pages@v5
         id: deployment
+
+  # GitHub は公開リポジトリで 60 日間 push が無いと schedule トリガーを自動停止する。
+  # 定期実行のたびに自分自身を re-enable して停止を先回りで防ぐ
+  # (liskin/gh-workflow-keepalive と同じ API 方式。ダミーコミットは作らない)。
+  # build/deploy とは独立で、権限も actions:write のみに限定する。
+  keepalive:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Re-enable this workflow
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/${GITHUB_REPOSITORY}/actions/workflows/deploy.yml/enable"

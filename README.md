@@ -15,7 +15,7 @@
 
 ## 公開API
 
-計算結果 (47都道府県庁所在地のコンセンサス予報・頭痛リスク・傘予報) を静的JSONで公開しています。キー不要・CORS対応・毎時更新。
+計算結果 (47都道府県庁所在地のコンセンサス予報・頭痛リスク・傘予報) を静的JSONで公開しています。キー不要・CORS対応・定期更新 (GitHub Actions、通常1〜5時間間隔)。
 
 ```
 https://moke-cloud.github.io/weather-tracker/api/v1/index.json
