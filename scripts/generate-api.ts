@@ -17,12 +17,25 @@
 import { mkdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { fetchMultiModelForecast, fetchEnsembleForecast } from '../src/lib/open-meteo'
-import { fetchAmedasStations, findNearestStation, fetchAmedasLatest } from '../src/lib/amedas'
 import { computeConsensus, CONSENSUS_LABEL } from '../src/lib/consensus'
+import { deriveDaily } from '../src/lib/daily'
 import { calculateHeadacheRisk } from '../src/lib/headache-model'
+import {
+  buildCorrections,
+  mergeObservation,
+  summarizeSkills,
+  type SiteData,
+} from '../src/lib/site-corrections'
+import type { Site } from '../src/lib/stations'
+import { formatJst, parseJst } from '../src/lib/time'
 import { computeUmbrellaForecast } from '../src/lib/umbrella'
-import type { AmedasObservation, HourlyPoint } from '../src/lib/types'
+import type { HourlyPoint } from '../src/lib/types'
 import { API_CITIES, type ApiCity } from './api-cities'
+import {
+  prepareCalibration,
+  serializeCaches,
+  type CalibrationContext,
+} from './api-calibration'
 import {
   fetchPreviousEnvelope,
   resolveFallbacks,
@@ -67,16 +80,24 @@ function envelope<T>(data: T, extraMeta: Record<string, unknown> = {}): Envelope
   }
 }
 
-/** 直近の実測 (取得失敗は null で続行) */
-async function fetchObservation(city: ApiCity): Promise<AmedasObservation | null> {
-  try {
-    const stations = await fetchAmedasStations()
-    const nearest = findNearestStation(stations, city.lat, city.lon)
-    if (!nearest) return null
-    return await fetchAmedasLatest(nearest.id)
-  } catch {
-    return null
+/** これより古い実測は observation に載せない (アプリの「現在の天気」と同じ基準) */
+const OBSERVATION_MAX_AGE_MS = 90 * 60_000
+
+/** 観測所1つぶんの補正の材料 (補正用データが無ければ null) */
+function siteDataOf(site: Site | null | undefined, ctx: CalibrationContext | null): SiteData | null {
+  if (!site || !ctx) return null
+  const obs = ctx.observations.get(site.station.id)
+  return {
+    site,
+    models: ctx.siteModels.get(site.station.id) ?? null,
+    hours: obs?.hours ?? [],
+    latest: obs?.latest ?? null,
+    calibration: ctx.calibrations.get(site.station.id) ?? null,
   }
+}
+
+function round(v: number | null, digits: number): number | null {
+  return v == null ? null : Math.round(v * 10 ** digits) / 10 ** digits
 }
 
 function compactHour(h: HourlyPoint) {
@@ -101,27 +122,44 @@ interface CityResult {
   summary: Record<string, unknown>
 }
 
-async function buildCity(city: ApiCity): Promise<CityResult> {
-  const [forecast, ensemble, amedas] = await Promise.all([
+async function buildCity(city: ApiCity, ctx: CalibrationContext | null): Promise<CityResult> {
+  const [forecast, ensemble] = await Promise.all([
     fetchMultiModelForecast(city.lat, city.lon),
     fetchEnsembleForecast(city.lat, city.lon),
-    fetchObservation(city),
   ])
 
-  const consensus = computeConsensus(forecast.models, amedas)
+  const now = Date.now()
+  const sites = ctx?.sitesBySlug.get(city.slug) ?? null
+  const temp = siteDataOf(sites?.temp, ctx)
+  const pressure = siteDataOf(sites?.pressure, ctx)
+  const consensus = computeConsensus(forecast.models, {
+    now,
+    corrections: buildCorrections(temp, pressure, now),
+  })
   if (!consensus) throw new Error(`${city.slug}: コンセンサス予報を生成できません`)
 
-  const now = Date.now()
+  const fresh = (site: Site | null | undefined) => {
+    const latest = site ? (ctx?.observations.get(site.station.id)?.latest ?? null) : null
+    return site && latest && now - latest.time <= OBSERVATION_MAX_AGE_MS ? { site, latest } : null
+  }
+  const amedas = mergeObservation(fresh(sites?.temp), fresh(sites?.pressure), fresh(sites?.precip))
+  const skills = summarizeSkills(temp?.calibration ?? null, pressure?.calibration ?? null)
+  const calibrated = skills.some((s) => s.sampleCount > 0)
+  const stationOf = (site: Site | null | undefined) =>
+    site ? { name: site.station.name, distanceKm: round(site.distanceKm, 1) } : null
   const hourly = consensus.hourly.filter((h) => {
-    const t = new Date(h.time).getTime()
+    const t = parseJst(h.time)
     return t >= now - 3_600_000 && t <= now + HOURLY_HORIZON_H * 3_600_000
   })
+
+  // 日本時間の今日の日付 ("YYYY-MM-DD")。実行環境のタイムゾーンに依存させない
+  const todayJst = formatJst(now).slice(0, 10)
 
   const risk = calculateHeadacheRisk(forecast.models, ensemble, { preferred: consensus })
   const umbrella = computeUmbrellaForecast(forecast.models, consensus, 48, now, ensemble)
 
   const current =
-    hourly.find((h) => Math.abs(new Date(h.time).getTime() - now) <= 30 * 60_000) ??
+    hourly.find((h) => Math.abs(parseJst(h.time) - now) <= 30 * 60_000) ??
     hourly[0] ?? null
 
   const payload = {
@@ -135,13 +173,9 @@ async function buildCity(city: ApiCity): Promise<CityResult> {
     current: current ? compactHour(current) : null,
     observation: amedas,
     hourly: hourly.map(compactHour),
-    // past_days=3 を含む取得結果から当日以降のみ公開
-    daily: forecast.daily.filter((d) => {
-      const day = new Date(d.date)
-      const today = new Date(now)
-      today.setHours(0, 0, 0, 0)
-      return day.getTime() >= today.getTime()
-    }),
+    // past_days=3 を含む取得結果から当日以降のみ公開。
+    // 最高/最低気温・降水は補正後のコンセンサス予報から作り直した値
+    daily: deriveDaily(forecast.daily, consensus).filter((d) => d.date >= todayJst),
     headacheRisk: {
       score: risk.overallScore,
       level: risk.level,
@@ -166,7 +200,28 @@ async function buildCity(city: ApiCity): Promise<CityResult> {
       models: ['JMA MSM', 'ECMWF IFS 0.25°', 'ICON', 'UKMO', 'GFS', 'GEM'],
       ensembles: ['ECMWF ENS (51)', 'NOAA GEFS (31)'],
       degraded: forecast.status !== 'ok',
+      // true = 直近7日の実測との突き合わせで、モデルの偏り除去と重みづけをしている
+      calibrated,
+      stations: {
+        temperature: stationOf(sites?.temp),
+        pressure: stationOf(sites?.pressure),
+      },
     },
+    // モデル別の検証成績 (直近7日・1日前の予報と実測の差) と合成時の重み
+    verification: calibrated
+      ? {
+          windowDays: 7,
+          leadHours: 24,
+          models: skills.map((s) => ({
+            model: s.model,
+            samples: s.sampleCount,
+            maeTemperature: round(s.maeTemp, 2),
+            maePressure: round(s.maePressure, 2),
+            weightTemperature: round(s.weight, 3),
+            weightPressure: round(s.weightPressure, 3),
+          })),
+        }
+      : null,
   }
 
   const summary = {
@@ -213,9 +268,10 @@ function sleep(ms: number): Promise<void> {
 
 /** 全都市を生成し、成功分と失敗都市に振り分ける */
 async function buildCities(
-  cities: ApiCity[]
+  cities: ApiCity[],
+  ctx: CalibrationContext | null
 ): Promise<{ ok: CityResult[]; failed: ApiCity[] }> {
-  const results = await mapWithConcurrency(cities, CONCURRENCY, buildCity)
+  const results = await mapWithConcurrency(cities, CONCURRENCY, (city) => buildCity(city, ctx))
   const ok: CityResult[] = []
   const failed: ApiCity[] = []
   results.forEach((r, i) => {
@@ -233,7 +289,9 @@ async function main() {
   await mkdir(cityDir, { recursive: true })
 
   console.log(`公開API生成開始: ${API_CITIES.length}都市 → ${OUT_DIR}/${API_VERSION}`)
-  const pass1 = await buildCities(API_CITIES)
+  // 予報の補正に使う材料 (実測の履歴・補正値・観測所の予報)。失敗したら補正なしで続ける
+  const ctx = await prepareCalibration(API_CITIES, BASE_URL, Date.now())
+  const pass1 = await buildCities(API_CITIES, ctx)
   const ok = [...pass1.ok]
   let failedCities = pass1.failed
 
@@ -243,7 +301,7 @@ async function main() {
       `再試行: ${failedCities.length}都市 (${RETRY_DELAY_MS / 1000}秒待機後)`
     )
     await sleep(RETRY_DELAY_MS)
-    const pass2 = await buildCities(failedCities)
+    const pass2 = await buildCities(failedCities, ctx)
     ok.push(...pass2.ok)
     failedCities = pass2.failed
   }
@@ -313,7 +371,7 @@ async function main() {
     name: 'TenkiTracker Public API',
     description:
       '47都道府県庁所在地の天気コンセンサス予報・頭痛リスク予測・傘予報。' +
-      'キー不要・CORS対応。GitHub Actions で定期更新 (通常1〜5時間間隔、鮮度は meta.generatedAt を参照)。',
+      'キー不要・CORS対応。GitHub Actions で定期更新 (約4時間ごと、鮮度は meta.generatedAt を参照)。',
     docs: DOCS_URL,
     endpoints: {
       index: `${BASE_URL}/index.json`,
@@ -332,6 +390,15 @@ async function main() {
     JSON.stringify(envelope(index, { total: API_CITIES.length })),
     'utf8'
   )
+
+  // 次回の実行が続きから使う内部ファイル (実測の履歴・補正値)
+  if (ctx) {
+    const internalDir = join(OUT_DIR, API_VERSION, 'internal')
+    await mkdir(internalDir, { recursive: true })
+    const caches = serializeCaches(ctx)
+    await writeFile(join(internalDir, 'observations.json'), JSON.stringify(caches.observations), 'utf8')
+    await writeFile(join(internalDir, 'calibration.json'), JSON.stringify(caches.calibration), 'utf8')
+  }
 
   console.log(`生成完了: 新規 ${ok.length} / 前回データ再配信 ${stale.length}`)
   if (stale.length > 0) {

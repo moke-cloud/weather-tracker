@@ -1,6 +1,5 @@
 import { useState, useCallback, useEffect } from 'react'
 import { searchLocation, type GeoResult } from '../lib/open-meteo'
-import { fetchAmedasStations, findNearestStation } from '../lib/amedas'
 import { lookupPostalCode } from '../lib/postal-code'
 import { REGIONS, matchAddress, type AreaEntry } from '../lib/jp-areas'
 import type { Location } from '../lib/types'
@@ -35,20 +34,13 @@ export function LocationSearch({ onAdd, onClose }: LocationSearchProps) {
   }, [onClose])
 
   const resolveAndAdd = useCallback(
-    async (name: string, lat: number, lon: number, admin1?: string) => {
-      let amedasId: string | undefined
-      try {
-        const stations = await fetchAmedasStations()
-        const nearest = findNearestStation(stations, lat, lon)
-        if (nearest) amedasId = nearest.id
-      } catch { /* optional */ }
-
+    (name: string, lat: number, lon: number, admin1?: string) => {
+      // 観測所は天気の取得時に要素別に選ぶ (lib/stations.ts)。ここでは決めない
       const location: Location = {
         id: `${lat}_${lon}_${Date.now()}`,
         name: admin1 ? `${name} (${admin1})` : name,
         latitude: lat,
         longitude: lon,
-        amedasStationId: amedasId,
         createdAt: Date.now(),
       }
       onAdd(location)

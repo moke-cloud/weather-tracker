@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
 import type { Location } from './lib/types'
 import { getLocations, addLocation, removeLocation } from './lib/db'
+import { forgetLocation } from './lib/weather-service'
 import {
   isNotificationEnabled,
   enableNotifications,
@@ -123,6 +124,8 @@ function App() {
   const handleRemoveLocation = useCallback(async (id: string) => {
     await removeLocation(id)
     setLocations(await getLocations())
+    // この地点のために保存していたデータ (前回の天気・選んだ観測所) も消す
+    await forgetLocation(id)
   }, [])
 
   const toggleNotifications = useCallback(async () => {

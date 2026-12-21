@@ -5,8 +5,9 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc -b && vite build && vite build --config vite.sw.config.ts",
+    "build": "tsc -b && tsc --noEmit -p tsconfig.scripts.json && vite build && vite build --config vite.sw.config.ts",
     "build:api": "tsx scripts/generate-api.ts",
+    "backtest": "tsx scripts/backtest.ts",
     "test": "vitest run",
     "lint": "eslint .",
     "preview": "vite preview"

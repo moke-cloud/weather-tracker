@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, afterEach } from 'vitest'
-import { fetchJson, NonRetryableError } from './resilient-fetch'
+import { fetchJson, fetchText, NonRetryableError } from './resilient-fetch'
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -85,6 +85,43 @@ describe('fetchJson', () => {
         backoffMs: 1,
       })
     ).rejects.toThrow()
+    expect(mock).toHaveBeenCalledTimes(2)
+  })
+})
+
+describe('本文の読み込み', () => {
+  it('応答の先頭だけ届いて本文が止まっても、タイムアウトで打ち切る', async () => {
+    // 本文が永遠に終わらない応答 (中断されたら読み込みを失敗させる)
+    const mock = vi.fn((_url: string, init?: RequestInit) => {
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          init?.signal?.addEventListener('abort', () =>
+            controller.error(new DOMException('aborted', 'AbortError'))
+          )
+        },
+      })
+      return Promise.resolve(new Response(body, { status: 200 }))
+    })
+    vi.stubGlobal('fetch', mock)
+    await expect(
+      fetchJson('https://example.test/stalled', { timeoutMs: 20, retries: 1, backoffMs: 1 })
+    ).rejects.toThrow()
+    expect(mock).toHaveBeenCalledTimes(2)
+  })
+})
+
+describe('fetchText', () => {
+  it('成功時は本文をそのまま返す', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('2026-12-20T21:40:00+09:00\n')))
+    expect(await fetchText('https://example.test/t')).toBe('2026-12-20T21:40:00+09:00\n')
+  })
+
+  it('5xx は再試行し、全滅なら throw', async () => {
+    const mock = vi.fn().mockResolvedValue(new Response('', { status: 503 }))
+    vi.stubGlobal('fetch', mock)
+    await expect(
+      fetchText('https://example.test/t', { retries: 1, backoffMs: 1 })
+    ).rejects.toThrow('HTTP 503')
     expect(mock).toHaveBeenCalledTimes(2)
   })
 })

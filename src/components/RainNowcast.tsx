@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
   fetchRainNowcast,
   RAIN_LEVELS,
@@ -20,14 +20,26 @@ function levelColor(level: number): string | undefined {
   return rgb ? `rgb(${rgb[0]},${rgb[1]},${rgb[2]})` : undefined
 }
 
+/** ナウキャストの更新は5分ごと。これより短い間隔では取り直さない */
+const MIN_REFETCH_MS = 4 * 60_000
+
 export function RainNowcast({ latitude, longitude, refreshKey }: RainNowcastProps) {
   const [nowcast, setNowcast] = useState<RainNowcastData | null>(null)
   const [failed, setFailed] = useState(false)
+  /** 直近に取得を始めた地点と時刻 */
+  const lastFetchRef = useRef<{ key: string; at: number } | null>(null)
 
   useEffect(() => {
-    let cancelled = false
+    // 保存データの仮表示 → 最新データ、と続けて refreshKey が変わっても二重に取らない
+    const key = `${latitude},${longitude}`
+    const last = lastFetchRef.current
+    if (last && last.key === key && Date.now() - last.at < MIN_REFETCH_MS) return
+    const request = { key, at: Date.now() }
+    lastFetchRef.current = request
+
     fetchRainNowcast(latitude, longitude).then((result) => {
-      if (cancelled) return
+      // 後から始めた取得 (別の地点) があれば、そちらの結果を優先する
+      if (lastFetchRef.current !== request) return
       if (result) {
         setNowcast(result)
         setFailed(false)
@@ -35,10 +47,15 @@ export function RainNowcast({ latitude, longitude, refreshKey }: RainNowcastProp
         setFailed(true)
       }
     })
-    return () => {
-      cancelled = true
-    }
   }, [latitude, longitude, refreshKey])
+
+  // 画面から外れた後に届いた結果は捨てる
+  useEffect(
+    () => () => {
+      lastFetchRef.current = null
+    },
+    []
+  )
 
   const raining =
     nowcast != null &&

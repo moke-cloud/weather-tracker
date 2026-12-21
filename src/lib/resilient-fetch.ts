@@ -21,11 +21,21 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
-async function fetchOnce(url: string, timeoutMs: number): Promise<Response> {
+/**
+ * 1回ぶんの取得。タイムアウトは本文を読み終えるまで有効にする
+ * (応答の先頭だけ届いて本文が止まる回線でも、待ち続けない)。
+ */
+async function fetchOnce<T>(
+  url: string,
+  timeoutMs: number,
+  read: (res: Response) => Promise<T>
+): Promise<{ ok: true; value: T } | { ok: false; status: number }> {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeoutMs)
   try {
-    return await fetch(url, { signal: controller.signal })
+    const res = await fetch(url, { signal: controller.signal })
+    if (!res.ok) return { ok: false, status: res.status }
+    return { ok: true, value: await read(res) }
   } finally {
     clearTimeout(timer)
   }
@@ -39,6 +49,22 @@ export async function fetchJson<T>(
   url: string,
   options: ResilientFetchOptions = {}
 ): Promise<T> {
+  return fetchWithRetry(url, options, (res) => res.json() as Promise<T>)
+}
+
+/** テキストを取得する (タイムアウト・再試行は fetchJson と同じ) */
+export async function fetchText(
+  url: string,
+  options: ResilientFetchOptions = {}
+): Promise<string> {
+  return fetchWithRetry(url, options, (res) => res.text())
+}
+
+async function fetchWithRetry<T>(
+  url: string,
+  options: ResilientFetchOptions,
+  read: (res: Response) => Promise<T>
+): Promise<T> {
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
   const retries = options.retries ?? DEFAULT_RETRIES
   const backoffMs = options.backoffMs ?? DEFAULT_BACKOFF_MS
@@ -49,17 +75,14 @@ export async function fetchJson<T>(
       await sleep(backoffMs * 2 ** (attempt - 1))
     }
     try {
-      const res = await fetchOnce(url, timeoutMs)
-      if (!res.ok) {
-        // 4xx はリクエスト自体の問題なので再試行しても無駄なことが多いが、
-        // 429 (rate limit) は待てば直るため再試行する
-        if (res.status >= 400 && res.status < 500 && res.status !== 429) {
-          throw new NonRetryableError(`HTTP ${res.status}: ${url}`)
-        }
-        lastError = new Error(`HTTP ${res.status}: ${url}`)
-        continue
+      const res = await fetchOnce(url, timeoutMs, read)
+      if (res.ok) return res.value
+      // 4xx はリクエスト自体の問題なので再試行しても無駄なことが多いが、
+      // 429 (rate limit) は待てば直るため再試行する
+      if (res.status >= 400 && res.status < 500 && res.status !== 429) {
+        throw new NonRetryableError(`HTTP ${res.status}: ${url}`)
       }
-      return (await res.json()) as T
+      lastError = new Error(`HTTP ${res.status}: ${url}`)
     } catch (err) {
       if (err instanceof NonRetryableError) throw err
       lastError = err

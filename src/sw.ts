@@ -1,6 +1,7 @@
 /// <reference lib="webworker" />
 import { getLocations } from './lib/db'
 import { fetchWeatherForLocation } from './lib/weather-service'
+import { loadWeatherSnapshot } from './lib/weather-cache'
 import { computeRiskForData } from './lib/risk-service'
 import type { HeadacheRiskResult } from './lib/types'
 import { getNotifState, setNotifState, passesCooldown, SEVERITY } from './lib/notif-store'
@@ -8,21 +9,49 @@ import { buildNotification } from './lib/notif-content'
 
 declare const self: ServiceWorkerGlobalScope
 
-const CACHE_NAME = 'tenki-tracker-v4'
+const CACHE_NAME = 'tenki-tracker-v5'
 const BASE = '/weather-tracker/'
-const STATIC_ASSETS = [
-  BASE,
-  BASE + 'index.html',
-  BASE + 'manifest.json',
-  BASE + 'icon-192.png',
-  BASE + 'icon-512.png',
-]
+/** 画面 (index.html)。同じ内容を2つの URL で配っている */
+const SHELL_URLS = [BASE, BASE + 'index.html']
+const STATIC_ASSETS = [BASE + 'manifest.json', BASE + 'icon-192.png', BASE + 'icon-512.png']
 const PERIODIC_TAG = 'headache-check'
 
 /* ── Install / Activate / Fetch (オフラインキャッシュ) ── */
 
+/**
+ * 画面の殻をキャッシュに入れる。index.html が参照するハッシュ付きの JS/CSS も
+ * 一緒に入れる。初回訪問ではページが Service Worker の管理下に入る前に JS/CSS を
+ * 読み終えるため、これをしないと「index.html だけキャッシュにある」状態になり、
+ * 次の訪問までにデプロイがあると古い index.html が消えた JS を指して真っ白になる。
+ */
+const PRECACHE_TIMEOUT_MS = 10_000
+
+async function precache(): Promise<void> {
+  const cache = await caches.open(CACHE_NAME)
+  await cache.addAll(STATIC_ASSETS)
+  try {
+    // ブラウザのキャッシュを通さずに最新の index.html を取り、その1枚を画面として保存する
+    // (画面と JS/CSS が別々の版にならないようにする)
+    const res = await fetch(BASE + 'index.html', {
+      cache: 'no-store',
+      signal: AbortSignal.timeout(PRECACHE_TIMEOUT_MS),
+    })
+    if (!res.ok) throw new Error(`HTTP ${res.status}`)
+    const html = await res.clone().text()
+    const assets = [...html.matchAll(/(?:src|href)="([^"]*\/assets\/[^"]+)"/g)].map(
+      (m) => new URL(m[1], self.location.origin + BASE).href
+    )
+    // JS/CSS が入ってから画面を差し替える (画面だけ新しくて JS が無い状態を作らない)
+    await cache.addAll(assets)
+    await Promise.all(SHELL_URLS.map((url) => cache.put(url, res.clone())))
+  } catch {
+    // 取れなければ、ふつうの取得で画面だけ入れておく (JS/CSS は読み込み時にキャッシュされる)
+    await cache.addAll(SHELL_URLS).catch(() => {})
+  }
+}
+
 self.addEventListener('install', (event) => {
-  event.waitUntil(caches.open(CACHE_NAME).then((cache) => cache.addAll(STATIC_ASSETS)))
+  event.waitUntil(precache())
   self.skipWaiting()
 })
 
@@ -49,8 +78,11 @@ self.addEventListener('fetch', (event) => {
   }
 
   // アプリシェル: stale-while-revalidate
+  // ignoreVary: 画面からの要求 (Origin ヘッダー付き) と、install 時に先読みした分
+  // (ヘッダー無し) を同じものとして扱う。サーバーが Vary: Origin を返す環境で、
+  // 先読みした JS/CSS がキャッシュにあるのに使われないのを防ぐ
   event.respondWith(
-    caches.match(event.request).then((cached) => {
+    caches.match(event.request, { ignoreVary: true }).then((cached) => {
       const fetchPromise = fetch(event.request)
         .then((response) => {
           if (response.ok) {
@@ -122,7 +154,9 @@ async function runHeadacheCheck(): Promise<void> {
 
   for (const loc of locations) {
     try {
-      const data = await fetchWeatherForLocation(loc)
+      const data = await fetchWeatherForLocation(loc, {
+        previous: await loadWeatherSnapshot(loc.id),
+      })
       // コンセンサス予報 + 日記個人化を適用 (ページ側と同一の共通計算)
       const risk = await computeRiskForData(data)
       const sev = SEVERITY[risk.level]

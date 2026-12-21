@@ -18,7 +18,7 @@
 - **認証:** 不要 (APIキーなし)
 - **料金:** 無料
 - **CORS:** 全オリジン許可 (`Access-Control-Allow-Origin: *`) — ブラウザから直接fetch可能
-- **更新頻度:** 1時間ごとの生成を予定 (毎時23分頃に起動)。ただし GitHub Actions のスケジュール実行は負荷状況により遅延・間引きされるため、実際の更新間隔は1〜5時間程度です。鮮度は必ず `meta.generatedAt` で確認してください
+- **更新頻度:** 約4時間ごと。GitHub Actions のスケジュール実行は負荷状況により遅延・間引きされるため、間隔が延びることがあります。鮮度は必ず `meta.generatedAt` で確認してください
 - **配信:** GitHub Pages (静的JSON)
 
 ## 2. ベースURL
@@ -105,7 +105,13 @@ https://moke-cloud.github.io/weather-tracker/api/v1
 
 ### 5.2 `data.current` / `data.hourly[]` — コンセンサス予報 (時間別)
 
-`current` は現在時刻に最も近い1点、`hourly` は現在〜48時間先の配列です。いずれも6モデル加重平均+実測補正後の値です。
+`current` は現在時刻に最も近い1点、`hourly` は現在〜48時間先の配列です。いずれも6モデルを合成した値で、気温・気圧・湿度・風速は次の補正をかけています (降水は既定の重みで合成)。
+
+1. 直近7日の予報と AMeDAS 実測を突き合わせ、モデルごとの偏り (外し方の癖) を引く
+2. 偏りを除いた後の誤差が小さいモデルほど重くして合成する (重みは要素ごと・何時間先かごとに別)
+3. 最新の実測との差を、先の時刻ほど弱めながら足す
+
+補正が効いているかは `forecastSource.calibrated`、モデル別の成績は `verification` で確認できます。
 
 | フィールド | 型 | 単位 | 説明 |
 |---|---|---|---|
@@ -121,7 +127,7 @@ https://moke-cloud.github.io/weather-tracker/api/v1
 
 ### 5.3 `data.observation` — AMeDAS実測値
 
-最寄りAMeDAS観測点の最新実測値。観測点が30km圏内に無い場合などは `null` です。
+AMeDAS の最新実測値 (90分以内のもの)。気温・湿度・風・降水は「気温を測っている最寄りの観測所」、気圧は「気圧を測っている最寄りの観測所」から取ります (どちらも30km圏内)。該当する観測所が無い要素は `null`、ひとつも無ければ全体が `null` です。
 
 | フィールド | 型 | 単位 | 説明 |
 |---|---|---|---|
@@ -140,9 +146,9 @@ https://moke-cloud.github.io/weather-tracker/api/v1
 |---|---|---|---|
 | `date` | string | — | 日付 (`2026-07-03`) |
 | `weatherCode` | number \| null | — | WMO天気コード |
-| `tempMax` / `tempMin` | number \| null | ℃ | 最高/最低気温 |
-| `precipSum` | number \| null | mm | 日降水量 |
-| `precipProbMax` | number \| null | % | 日最大降水確率 |
+| `tempMax` / `tempMin` | number \| null | ℃ | 最高/最低気温 (補正後のコンセンサス予報の時間値から算出) |
+| `precipSum` | number \| null | mm | 日降水量 (同上) |
+| `precipProbMax` | number \| null | % | 日最大降水確率 (同上) |
 | `uvIndexMax` | number \| null | — | 日最大UV指数 |
 
 ### 5.5 `data.headacheRisk` — 頭痛リスク予測
@@ -196,6 +202,22 @@ https://moke-cloud.github.io/weather-tracker/api/v1
 | `models` | string[] | 使用した決定論モデル |
 | `ensembles` | string[] | 使用したアンサンブル |
 | `degraded` | boolean | `true` の場合、一部モデルの取得に失敗しており通常より精度が落ちる可能性 |
+| `calibrated` | boolean | `true` の場合、実測との突き合わせによる偏り除去と重みづけが効いている。`false` は既定の重みだけで合成 (実測や過去予報が取れなかったとき) |
+| `stations.temperature` / `stations.pressure` | object \| null | 突き合わせに使った観測所: `name` (観測所名), `distanceKm` (都市座標からの距離) |
+
+### 5.8 `data.verification` — モデル別の検証成績
+
+直近7日ぶんの「1日前の予報」と実測の差です。補正が効いていないとき (`calibrated: false`) は `null`。
+
+| フィールド | 型 | 説明 |
+|---|---|---|
+| `windowDays` | number | 検証期間 (日) |
+| `leadHours` | number | 何時間前の予報を検証したか |
+| `models[].model` | string | モデル名 (`JMA` / `ECMWF` / `ICON` / `UKMO` / `GFS` / `GEM`) |
+| `models[].samples` | number | 突き合わせた件数 (気温+気圧) |
+| `models[].maeTemperature` | number \| null | 気温の平均絶対誤差 (℃・補正前) |
+| `models[].maePressure` | number \| null | 気圧の平均絶対誤差 (hPa・補正前) |
+| `models[].weightTemperature` / `weightPressure` | number \| null | 合成時の重み (全モデル合計1) |
 
 ## 6. 時刻形式の注意 (重要)
 
@@ -264,8 +286,9 @@ for city in body["data"]:
 
 ## 10. 更新タイミングとキャッシュ
 
-- 生成ジョブは毎時23分頃の起動を予定していますが、GitHub Actions のスケジュール実行はベストエフォートで、負荷状況により遅延・間引きされます (実績では1日6〜7回、1〜5時間間隔)
-- レスポンスの鮮度は `meta.generatedAt` で確認してください (通常1〜5時間前)
+- 前回の生成から約4時間たつと作り直します。起動は GitHub Actions のスケジュール実行 (ベストエフォート) に頼っているため、負荷状況により間隔が延びることがあります
+- 毎時ではなく約4時間ごとなのは、データ元 Open-Meteo の無料枠 (1日1万回) に収めるためです。予報モデル自体の更新も3〜6時間ごとです
+- レスポンスの鮮度は `meta.generatedAt` で確認してください
 - 上流API障害時は前回生成分を再配信します (`meta.stale: true`、§4参照)。その間 `meta.generatedAt` はさらに古くなります
 - クライアント側は**10分以上のキャッシュを推奨**します (それより短い間隔でポーリングしても内容は変わりません)
 
@@ -276,6 +299,7 @@ for city in body["data"]:
 - 個別モデルの取得失敗時は `data.forecastSource.degraded: true` になります (欠測ではなく残りモデルで生成)
 - 可用性はGitHub Pagesに準拠します (SLAなし)。形式変更がある場合は `meta.version` を更新します
 - 商用利用を検討される場合は、データ元であるOpen-Meteoの利用規約 (非商用無料枠) を別途ご確認ください
+- `/internal/` 以下のファイルは生成ジョブ自身が次回の実行で使う作業用データです。形式は予告なく変わるので利用しないでください
 
 ## 12. 都市slug一覧 (47件)
 
@@ -303,3 +327,4 @@ for city in body["data"]:
 | 日付 | 内容 |
 |---|---|
 | 2026-07-03 | v1 公開。6モデルコンセンサス・82メンバーアンサンブル・頭痛リスク・傘予報 |
+| 2026-12-20 | コンセンサス予報に実測との突き合わせによる補正 (偏り除去・誤差に応じた重み) を追加。`forecastSource.calibrated` / `forecastSource.stations` / `verification` を追加 (既存フィールドは変更なし)。日別の最高/最低気温・降水を補正後の値から算出。更新間隔を約4時間ごとに変更 |

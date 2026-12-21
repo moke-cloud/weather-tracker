@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
+import { memo, useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import {
   DndContext,
   closestCenter,
@@ -14,13 +14,16 @@ import {
   verticalListSortingStrategy,
 } from '@dnd-kit/sortable'
 import { CSS } from '@dnd-kit/utilities'
-import type { LocationWeather, ModelSkill } from '../lib/types'
-import { fetchWeatherForLocation } from '../lib/weather-service'
+import type { LocationWeather } from '../lib/types'
+import {
+  fetchWeatherForLocation,
+  refreshCalibration,
+  rebuildFromStore,
+} from '../lib/weather-service'
+import { loadWeatherSnapshot } from '../lib/weather-cache'
 import type { Location } from '../lib/types'
 import { useTileOrder, TILE_LABELS, type TileId } from '../lib/tile-order'
 import { computeRiskForData } from '../lib/risk-service'
-import { getModelSkills } from '../lib/accuracy'
-import { CONSENSUS_LABEL } from '../lib/consensus'
 import { maybeNotify } from '../lib/notifications'
 import { WeatherCard } from './WeatherCard'
 import { WeatherIcon } from './WeatherIcon'
@@ -33,20 +36,11 @@ import { ForecastTable } from './ForecastTable'
 import { UmbrellaTimeline } from './UmbrellaTimeline'
 import { RainNowcast } from './RainNowcast'
 import { BottomNav } from './BottomNav'
-import { InfoTooltip } from './InfoTooltip'
-import type { GlossaryKey } from '../lib/glossary'
+import { ModelComparison } from './ModelComparison'
+import { RefreshCountdown } from './RefreshCountdown'
 
-const MODEL_TERM: Record<string, GlossaryKey> = {
-  JMA: 'jmaMsm',
-  ECMWF: 'ecmwfIfs',
-  ICON: 'iconModel',
-  UKMO: 'ukmoModel',
-  GFS: 'gfs',
-  GEM: 'gemModel',
-  [CONSENSUS_LABEL]: 'consensusForecast',
-}
-
-const AUTO_REFRESH_MS = 10 * 60_000 // 10 minutes
+/** 実測 (10分ごとに変わる) を取り直す間隔。予報は weather-service 側で30分使い回す */
+const AUTO_REFRESH_MS = 10 * 60_000
 
 // BottomNav からのジャンプ時に展開する折りたたみセクションのキー接頭辞
 // (toggleSection のキー `${prefix}_${locId}` と一致させる)
@@ -55,6 +49,11 @@ const SECTION_KEY_PREFIX: Partial<Record<TileId, string>> = {
   airquality: 'aqi',
   models: 'models',
   diary: 'diary',
+}
+
+function sectionKey(tile: TileId, locId: string): string | null {
+  const prefix = SECTION_KEY_PREFIX[tile]
+  return prefix ? `${prefix}_${locId}` : null
 }
 
 interface DashboardProps {
@@ -66,13 +65,23 @@ export function Dashboard({ locations, onRemoveLocation }: DashboardProps) {
   const [weatherData, setWeatherData] = useState<Map<string, LocationWeather>>(new Map())
   const [loading, setLoading] = useState<Set<string>>(new Set())
   const [errors, setErrors] = useState<Map<string, string>>(new Map())
+  /** 前回保存したデータを仮表示中の地点 (最初の取得が終わるまで) */
+  const [restored, setRestored] = useState<Set<string>>(new Set())
   const [expandedSections, setExpandedSections] = useState<Set<string>>(new Set())
   const [editMode, setEditMode] = useState(false)
   const [dragging, setDragging] = useState(false)
-  const [nextRefreshIn, setNextRefreshIn] = useState(AUTO_REFRESH_MS)
+  const [nextRefreshAt, setNextRefreshAt] = useState(() => Date.now() + AUTO_REFRESH_MS)
   const { order, reorder, resetOrder } = useTileOrder()
-  const refreshTimerRef = useRef<ReturnType<typeof setInterval> | null>(null)
-  const countdownRef = useRef<ReturnType<typeof setInterval> | null>(null)
+
+  // タイマーや非同期処理から「今の値」を読むための写し
+  const weatherRef = useRef(weatherData)
+  const locationsRef = useRef(locations)
+  /** 最初の読み込みを始めた地点 (地点一覧が変わっても二重に取りに行かない) */
+  const startedRef = useRef(new Set<string>())
+  useEffect(() => {
+    weatherRef.current = weatherData
+    locationsRef.current = locations
+  }, [weatherData, locations])
 
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 8 } }),
@@ -92,10 +101,9 @@ export function Dashboard({ locations, onRemoveLocation }: DashboardProps) {
 
   // BottomNav ジャンプ前: 対象が折りたたみセクションなら展開しておく
   const ensureExpanded = useCallback((tile: TileId, locId: string) => {
-    const prefix = SECTION_KEY_PREFIX[tile]
-    if (!prefix) return
+    const key = sectionKey(tile, locId)
+    if (!key) return
     setExpandedSections(prev => {
-      const key = `${prefix}_${locId}`
       if (prev.has(key)) return prev
       const next = new Set(prev)
       next.add(key)
@@ -103,22 +111,49 @@ export function Dashboard({ locations, onRemoveLocation }: DashboardProps) {
     })
   }, [])
 
-  const fetchData = useCallback(async (location: Location) => {
+  const storeData = useCallback((id: string, data: LocationWeather) => {
+    weatherRef.current = new Map(weatherRef.current).set(id, data)
+    setWeatherData(weatherRef.current)
+  }, [])
+
+  const fetchData = useCallback(async (location: Location, force = false) => {
     setLoading(prev => new Set(prev).add(location.id))
     setErrors(prev => {
+      if (!prev.has(location.id)) return prev
       const next = new Map(prev)
       next.delete(location.id)
       return next
     })
 
     try {
-      const data = await fetchWeatherForLocation(location)
-      setWeatherData(prev => new Map(prev).set(location.id, data))
+      const data = await fetchWeatherForLocation(location, {
+        previous: weatherRef.current.get(location.id) ?? null,
+        force,
+      })
+      storeData(location.id, data)
+
+      // 補正値 (モデルの偏り・重み) が古ければ裏で計算し直し、終わったら合成し直す。
+      // 初回は実測7日ぶんの取得があるので、表示を待たせないよう後回しにしている
+      refreshCalibration(location)
+        .then(async changed => {
+          if (!changed) return
+          // 待っている間に新しい取得結果へ置き換わっていたら、そちらを優先する
+          if (weatherRef.current.get(location.id) !== data) return
+          const rebuilt = await rebuildFromStore(data)
+          if (weatherRef.current.get(location.id) === data) storeData(location.id, rebuilt)
+        })
+        .catch(() => {
+          // 補正は補助機能。失敗しても今の表示を続ける
+        })
 
       // Check headache notification (開いている間の通知。閉じている間は sw.ts が担当)
       // コンセンサス予報 + 日記個人化を適用した共通計算を使う
-      const risk = await computeRiskForData(data)
-      await maybeNotify(risk.level, risk.label, risk.summary)
+      try {
+        const risk = await computeRiskForData(data)
+        await maybeNotify(risk.level, risk.label, risk.summary)
+      } catch {
+        // 通知は補助機能。失敗しても、取れた天気の表示はそのまま続ける
+      }
     } catch (err) {
       setErrors(prev =>
         new Map(prev).set(
@@ -132,69 +167,75 @@ export function Dashboard({ locations, onRemoveLocation }: DashboardProps) {
         next.delete(location.id)
         return next
       })
+      setRestored(prev => {
+        if (!prev.has(location.id)) return prev
+        const next = new Set(prev)
+        next.delete(location.id)
+        return next
+      })
     }
-  }, [])
+  }, [storeData])
 
-  const fetchAll = useCallback(() => {
-    for (const loc of locations) {
-      fetchData(loc)
-    }
-    setNextRefreshIn(AUTO_REFRESH_MS)
-  }, [locations, fetchData])
-
-  // Initial fetch
-  useEffect(() => {
-    for (const loc of locations) {
-      const existing = weatherData.get(loc.id)
+  /** 取得から10分以上たった地点だけ取り直す */
+  const refreshStale = useCallback(() => {
+    for (const loc of locationsRef.current) {
+      const existing = weatherRef.current.get(loc.id)
       if (!existing || Date.now() - existing.fetchedAt > AUTO_REFRESH_MS) {
         fetchData(loc)
       }
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [locations])
+  }, [fetchData])
 
-  // Auto-refresh timer
+  // 初回: 前回保存したデータがあればすぐ表示し、そのうえで取り直す
+  useEffect(() => {
+    // 削除された地点は、同じ id で登録し直されたらもう一度読み込めるようにしておく
+    const ids = new Set(locations.map(l => l.id))
+    for (const id of startedRef.current) {
+      if (!ids.has(id)) startedRef.current.delete(id)
+    }
+
+    for (const loc of locations) {
+      if (startedRef.current.has(loc.id)) continue
+      startedRef.current.add(loc.id)
+      // 途中で地点一覧が変わっても、始めた読み込みは最後までやる
+      // (ここで打ち切ると、その地点は次の自動更新まで何も表示されなくなる)
+      loadWeatherSnapshot(loc.id)
+        .catch(() => null)
+        .then(snapshot => {
+          // 読んでいる間に地点が削除されていたら何もしない
+          if (!locationsRef.current.some(l => l.id === loc.id)) return
+          // 読んでいる間に取得が終わっていたら、古いデータで上書きしない
+          if (snapshot && !weatherRef.current.has(loc.id)) {
+            storeData(loc.id, snapshot)
+            setRestored(prev => new Set(prev).add(loc.id))
+          }
+          fetchData(loc)
+        })
+    }
+  }, [locations, fetchData, storeData])
+
+  // 自動更新
   useEffect(() => {
     if (locations.length === 0) return
 
-    // Clear existing timers
-    if (refreshTimerRef.current) clearInterval(refreshTimerRef.current)
-    if (countdownRef.current) clearInterval(countdownRef.current)
-
-    setNextRefreshIn(AUTO_REFRESH_MS)
-
-    refreshTimerRef.current = setInterval(() => {
-      // Only refresh if tab is visible
-      if (!document.hidden) {
-        fetchAll()
-      }
+    const schedule = () => setNextRefreshAt(Date.now() + AUTO_REFRESH_MS)
+    schedule()
+    const timer = setInterval(() => {
+      schedule()
+      // 裏に回っている間は取りに行かない (戻ったときに古ければ取り直す)
+      if (!document.hidden) refreshStale()
     }, AUTO_REFRESH_MS)
 
-    countdownRef.current = setInterval(() => {
-      setNextRefreshIn(prev => Math.max(0, prev - 1000))
-    }, 1000)
-
-    // Pause/resume on visibility change
     const handleVisibility = () => {
-      if (!document.hidden) {
-        // Check if data is stale
-        for (const loc of locations) {
-          const existing = weatherData.get(loc.id)
-          if (!existing || Date.now() - existing.fetchedAt > AUTO_REFRESH_MS) {
-            fetchData(loc)
-          }
-        }
-      }
+      if (!document.hidden) refreshStale()
     }
     document.addEventListener('visibilitychange', handleVisibility)
 
     return () => {
-      if (refreshTimerRef.current) clearInterval(refreshTimerRef.current)
-      if (countdownRef.current) clearInterval(countdownRef.current)
+      clearInterval(timer)
       document.removeEventListener('visibilitychange', handleVisibility)
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [locations.length])
+  }, [locations.length, refreshStale])
 
   function handleDragEnd(event: DragEndEvent) {
     setDragging(false)
@@ -217,16 +258,11 @@ export function Dashboard({ locations, onRemoveLocation }: DashboardProps) {
     )
   }
 
-  const refreshMin = Math.floor(nextRefreshIn / 60_000)
-  const refreshSec = Math.floor((nextRefreshIn % 60_000) / 1000)
-
   return (
     <div className="space-y-10">
       {/* Toolbar */}
       <div className="flex items-center justify-between">
-        <div className="nums text-xs text-ink-subtle">
-          次の自動更新: {refreshMin}:{String(refreshSec).padStart(2, '0')}
-        </div>
+        <RefreshCountdown nextAt={nextRefreshAt} />
         <div className="flex items-center gap-2">
           {editMode && (
             <button
@@ -253,6 +289,7 @@ export function Dashboard({ locations, onRemoveLocation }: DashboardProps) {
         const data = weatherData.get(loc.id)
         const isLoading = loading.has(loc.id)
         const error = errors.get(loc.id)
+        const isRestored = restored.has(loc.id)
 
         return (
           <section key={loc.id}>
@@ -266,12 +303,13 @@ export function Dashboard({ locations, onRemoveLocation }: DashboardProps) {
                       hour: '2-digit',
                       minute: '2-digit',
                     })}
-                    更新
+                    {isRestored ? ' 時点' : ' 更新'}
                   </span>
                 )}
                 <button
-                  onClick={() => fetchData(loc)}
+                  onClick={() => fetchData(loc, true)}
                   disabled={isLoading}
+                  aria-label={`${loc.name} を更新`}
                   className="text-xs px-3 py-1 rounded-md bg-surface border border-line text-ink-muted hover:bg-surface-sunk disabled:opacity-50 transition-colors duration-200 ease-out"
                 >
                   {isLoading ? '更新中...' : '\u21BB'}
@@ -299,6 +337,12 @@ export function Dashboard({ locations, onRemoveLocation }: DashboardProps) {
               </div>
             )}
 
+            {data && isRestored && !data.stale && (
+              <div className="rounded-lg bg-surface p-2.5 mb-3 border border-line text-xs text-ink-muted">
+                前回のデータを表示しています。最新のデータを取得中…
+              </div>
+            )}
+
             {data?.stale && (
               <div className="rounded-lg bg-caution-soft p-3 mb-3 text-sm text-ink flex items-start gap-2">
                 <span className="font-semibold shrink-0">オフライン表示:</span>
@@ -315,7 +359,7 @@ export function Dashboard({ locations, onRemoveLocation }: DashboardProps) {
               </div>
             )}
 
-            {data && !data.stale && data.sources && hasDegradedSource(data.sources) && (
+            {data && !data.stale && !isRestored && data.sources && hasDegradedSource(data.sources) && (
               <div className="rounded-lg bg-surface p-2.5 mb-3 border border-line text-xs text-ink-muted">
                 一部のデータソースが応答していません:{' '}
                 {describeDegradedSources(data.sources)}
@@ -333,17 +377,20 @@ export function Dashboard({ locations, onRemoveLocation }: DashboardProps) {
               >
                 <SortableContext items={order} strategy={verticalListSortingStrategy}>
                   <div className="space-y-3">
-                    {order.map(tileId => (
-                      <SortableTile key={tileId} id={tileId} locId={loc.id} editMode={editMode}>
-                        <TileContent
-                          tileId={tileId}
-                          data={data}
-                          locId={loc.id}
-                          expandedSections={expandedSections}
-                          toggleSection={toggleSection}
-                        />
-                      </SortableTile>
-                    ))}
+                    {order.map(tileId => {
+                      const key = sectionKey(tileId, loc.id)
+                      return (
+                        <SortableTile key={tileId} id={tileId} locId={loc.id} editMode={editMode}>
+                          <TileContent
+                            tileId={tileId}
+                            data={data}
+                            sectionKey={key}
+                            isOpen={key != null && expandedSections.has(key)}
+                            toggleSection={toggleSection}
+                          />
+                        </SortableTile>
+                      )
+                    })}
                   </div>
                 </SortableContext>
               </DndContext>
@@ -424,22 +471,33 @@ function SortableTile({
 
 /* ── Tile content router ── */
 
-function TileContent({
-  tileId,
-  data,
-  locId,
-  expandedSections,
-  toggleSection,
-}: {
+interface TileContentProps {
   tileId: TileId
   data: LocationWeather
-  locId: string
-  expandedSections: Set<string>
+  /** 折りたたみセクションのキー (折りたたまないタイルは null) */
+  sectionKey: string | null
+  isOpen: boolean
   toggleSection: (key: string) => void
-}) {
+}
+
+/**
+ * タイルの中身。props が変わらない限り描き直さない
+ * (他の地点の読み込み状態や、別タイルの開閉で全タイルが描き直されるのを防ぐ)。
+ */
+const TileContent = memo(function TileContent({
+  tileId,
+  data,
+  sectionKey,
+  isOpen,
+  toggleSection,
+}: TileContentProps) {
+  const onToggle = useCallback(() => {
+    if (sectionKey) toggleSection(sectionKey)
+  }, [sectionKey, toggleSection])
+
   switch (tileId) {
     case 'weather':
-      return <WeatherCard amedas={data.amedas} models={data.models} />
+      return <WeatherCard amedas={data.amedas} models={data.models} consensus={data.consensus} />
     case 'rain':
       return (
         <RainNowcast
@@ -458,46 +516,35 @@ function TileContent({
       return <ForecastTable daily={data.daily} />
     case 'pressure':
       return (
-        <CollapsibleSection
-          title={'気圧トレンド・アンサンブル'}
-          isOpen={expandedSections.has(`pressure_${locId}`)}
-          onToggle={() => toggleSection(`pressure_${locId}`)}
-        >
+        <CollapsibleSection title={'気圧トレンド・アンサンブル'} isOpen={isOpen} onToggle={onToggle}>
           <PressureChart models={data.models} consensus={data.consensus} ensemble={data.ensemble} amedas={data.amedas} />
         </CollapsibleSection>
       )
     case 'airquality':
       return (
-        <CollapsibleSection
-          title={'UV・大気質 (PM2.5/AQI)'}
-          isOpen={expandedSections.has(`aqi_${locId}`)}
-          onToggle={() => toggleSection(`aqi_${locId}`)}
-        >
+        <CollapsibleSection title={'UV・大気質 (PM2.5/AQI)'} isOpen={isOpen} onToggle={onToggle}>
           <AirQualityCard data={data.airQuality} />
         </CollapsibleSection>
       )
     case 'models':
       return (
-        <CollapsibleSection
-          title={'マルチモデル比較'}
-          isOpen={expandedSections.has(`models_${locId}`)}
-          onToggle={() => toggleSection(`models_${locId}`)}
-        >
-          <ModelComparisonInfo models={data.models} consensus={data.consensus} />
+        <CollapsibleSection title={'マルチモデル比較'} isOpen={isOpen} onToggle={onToggle}>
+          <ModelComparison
+            models={data.models}
+            consensus={data.consensus}
+            calibration={data.calibration}
+            now={data.fetchedAt}
+          />
         </CollapsibleSection>
       )
     case 'diary':
       return (
-        <CollapsibleSection
-          title={'頭痛日記'}
-          isOpen={expandedSections.has(`diary_${locId}`)}
-          onToggle={() => toggleSection(`diary_${locId}`)}
-        >
+        <CollapsibleSection title={'頭痛日記'} isOpen={isOpen} onToggle={onToggle}>
           <HeadacheDiary />
         </CollapsibleSection>
       )
   }
-}
+})
 
 /* ── Collapsible section ── */
 
@@ -516,6 +563,7 @@ function CollapsibleSection({
     <div className="rounded-lg bg-surface shadow-md overflow-hidden">
       <button
         onClick={onToggle}
+        aria-expanded={isOpen}
         className="w-full flex items-center justify-between px-4 py-3 text-sm font-medium text-ink-muted hover:bg-surface-sunk transition-colors duration-200 ease-out"
       >
         <span>{title}</span>
@@ -546,115 +594,4 @@ function describeDegradedSources(
   if (sources.airQuality === 'error') parts.push('大気質')
   if (sources.amedas === 'error') parts.push('AMeDAS実測')
   return parts.join('・')
-}
-
-/* ── Model comparison table ── */
-
-function ModelComparisonInfo({
-  models,
-  consensus,
-}: {
-  models: LocationWeather['models']
-  consensus: LocationWeather['consensus']
-}) {
-  const now = new Date()
-  const hours = [0, 3, 6, 9, 12, 15, 18, 21, 24].map(
-    offset => new Date(now.getTime() + offset * 3600_000)
-  )
-  const rows = consensus ? [consensus, ...models] : models
-
-  return (
-    <div className="p-4 pt-0">
-      <div className="overflow-x-auto">
-        <table className="w-full text-xs">
-          <thead>
-            <tr className="border-b border-line">
-              <th className="text-left py-1 px-2 font-medium text-ink-muted">モデル</th>
-              {hours.map(h => (
-                <th key={h.toISOString()} className="nums py-1 px-1 font-medium text-center min-w-[44px] text-ink-muted">
-                  {h.getHours()}時
-                </th>
-              ))}
-            </tr>
-          </thead>
-          <tbody>
-            {rows.map(m => (
-              <tr key={m.model} className="border-b border-line/60">
-                <td className="py-1.5 px-2 text-ink">
-                  <span className="inline-flex items-center gap-1">
-                    <span className="inline-block w-2 h-2 rounded-full" style={{ backgroundColor: m.color }} />
-                    {m.model}
-                    {MODEL_TERM[m.model] && <InfoTooltip term={MODEL_TERM[m.model]} />}
-                  </span>
-                </td>
-                {hours.map(h => {
-                  const point = m.hourly.find(p => {
-                    const diff = Math.abs(new Date(p.time).getTime() - h.getTime())
-                    return diff < 2 * 3600_000
-                  })
-                  return (
-                    <td key={h.toISOString()} className="nums py-1.5 px-1 text-center text-ink" title="気温 (℃)">
-                      {point?.temperature !== null && point?.temperature !== undefined
-                        ? `${point.temperature.toFixed(0)}\u00B0C`
-                        : '--'}
-                    </td>
-                  )
-                })}
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-      <p className="inline-flex items-center gap-1 text-[10px] text-ink-subtle mt-2">
-        数値は予報気温(℃)。モデル間の温度差が大きいほど予報の不確実性が高い
-        <InfoTooltip term="modelDivergence" />
-      </p>
-      <ModelSkillFooter />
-    </div>
-  )
-}
-
-/* ── Model verification skill (MAE vs AMeDAS) ── */
-
-function ModelSkillFooter() {
-  const [skills, setSkills] = useState<ModelSkill[]>([])
-
-  useEffect(() => {
-    let cancelled = false
-    getModelSkills().then(s => {
-      if (!cancelled) setSkills(s)
-    })
-    return () => {
-      cancelled = true
-    }
-  }, [])
-
-  const verified = skills.filter(s => s.sampleCount > 0)
-  if (verified.length === 0) {
-    return (
-      <p className="text-[10px] text-ink-subtle mt-2">
-        実測との照合データを蓄積中。予報と AMeDAS 実測の照合が進むと、
-        精度の良いモデルの重みが自動的に増えます。
-      </p>
-    )
-  }
-
-  return (
-    <div className="mt-3 pt-2 border-t border-line">
-      <p className="inline-flex items-center gap-1 text-[10px] font-medium text-ink-muted mb-1">
-        実測との照合成績 (直近7日・小さいほど正確)
-        <InfoTooltip term="modelSkill" />
-      </p>
-      <div className="flex flex-wrap gap-x-4 gap-y-1">
-        {skills.map(s => (
-          <span key={s.model} className="nums text-[10px] text-ink-muted">
-            <span className="font-medium text-ink">{s.model}</span>
-            {s.maeTemp != null && ` 気温±${s.maeTemp.toFixed(1)}℃`}
-            {s.maePressure != null && ` 気圧±${s.maePressure.toFixed(1)}hPa`}
-            {` (重み${Math.round(s.weight * 100)}%)`}
-          </span>
-        ))}
-      </div>
-    </div>
-  )
 }

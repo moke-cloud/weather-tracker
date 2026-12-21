@@ -5,33 +5,90 @@ on:
     branches: [main]
   workflow_dispatch:
   schedule:
-    # 毎時23分: 公開API (api/v1/*.json) のデータを更新して再デプロイ。
-    # 毎時0分前後は GitHub Actions の高負荷帯で schedule が遅延・間引きされやすいため分をずらしている
-    # (それでも実績は1日6〜7回程度。schedule はベストエフォート)。
-    - cron: '23 * * * *'
+    # 公開API (api/v1/*.json) を作り直して再デプロイする。
+    # GitHub Actions の schedule はベストエフォートで、実績では毎時1回の指定でも
+    # 1日2〜3回しか起動しなかった。そこで1時間に3回起動を試み、check ジョブで
+    # 「前回の生成から3時間45分以上たっているか」を見て、たっているときだけ作り直す。
+    # 毎時作り直さないのは、Open-Meteo の無料枠 (1日1万回) に収めるため
+    # (1回の生成で約1,300回ぶん使う。4時間ごとなら1日約9,000回)。
+    - cron: '7,27,47 * * * *'
 
 permissions:
   contents: read
   pages: write
   id-token: write
 
-concurrency:
-  group: pages
-  cancel-in-progress: true
+# 同時実行の制御はジョブごとに行う (下の build / deploy)。
+# ワークフロー全体を1つのグループにすると、20分おきの定期実行が、進行中の
+# push のデプロイを取り消したうえで自分は「データが新しいので作り直さない」と
+# 終わってしまい、コードの変更が公開されないままになる。
 
 jobs:
-  build:
+  # 定期実行のときだけ、公開中のデータが新しければ作り直しを省く。
+  # push (コード変更) と手動実行は常に作り直す。
+  check:
     runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions: {}
+    outputs:
+      run: ${{ steps.fresh.outputs.run }}
+    steps:
+      - id: fresh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          ALL_URL: https://moke-cloud.github.io/weather-tracker/api/v1/all.json
+          MIN_AGE_MINUTES: '225'
+          # 上流障害で前回データを再配信中の都市があるときは、早めに作り直しを試す
+          RETRY_AGE_MINUTES: '40'
+        run: |
+          if [ "$EVENT_NAME" != "schedule" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # 取得や解釈に失敗したら「古い」とみなして作り直す
+          node -e '
+            fetch(process.env.ALL_URL, { signal: AbortSignal.timeout(15000) })
+              .then((r) => r.json())
+              .then((j) => {
+                const age = (Date.now() - Date.parse(j.meta.generatedAt)) / 60000
+                const degraded = (j.meta.staleCities ?? []).length > 0
+                const limit = Number(degraded ? process.env.RETRY_AGE_MINUTES : process.env.MIN_AGE_MINUTES)
+                console.error(`前回の生成から ${Math.round(age)} 分 (作り直す目安 ${limit} 分)`)
+                console.log(`run=${!(age < limit)}`)
+              })
+              .catch((e) => {
+                console.error(`鮮度を確認できません: ${e.message}`)
+                console.log("run=true")
+              })
+          ' >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: check
+    if: needs.check.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # 作り直すと決まった実行どうしだけを、ブランチごとに同じグループに入れる。
+    # 作り直さない実行は自分専用のグループにして、他の実行に一切影響させない。
+    # push と手動実行は、進行中のビルドを取り消して新しいほうを残す。
+    # 定期実行は取り消さずに順番を待つ (push のビルドを定期実行が取り消して、
+    # その定期実行が失敗すると、コードの変更が公開されないまま残るため)。
+    concurrency:
+      group: ${{ needs.check.outputs.run == 'true' && format('pages-build-{0}', github.ref_name) || format('pages-skip-{0}', github.run_id) }}
+      cancel-in-progress: ${{ github.event_name != 'schedule' }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          # 定期実行は起動した時点ではなく、今の main を取る。
+          # 直前の push のビルドを取り消して残った場合でも、その変更を含めて公開するため
+          ref: ${{ github.event_name == 'schedule' && 'main' || '' }}
       - uses: actions/setup-node@v7
         with:
           node-version: '20'
           cache: npm
       - run: npm ci
-      # コード変更のない定期実行ではテストを省略して実行時間を短縮する
+      # 定期実行でも必ずテストする。定期実行は今の main を取るので、
+      # 直前の push の変更を初めてビルドするのが定期実行になることがある
       - run: npm test
-        if: github.event_name != 'schedule'
       - run: npm run build
       # 公開API生成は dist を空にする vite build の後に実行する
       - run: npm run build:api
@@ -44,6 +101,11 @@ jobs:
   deploy:
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # 公開は1つずつ、始まった順に最後までやる (途中で取り消さない)
+    concurrency:
+      group: pages-deploy
+      cancel-in-progress: false
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}

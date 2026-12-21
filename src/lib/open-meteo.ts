@@ -6,11 +6,15 @@ import type {
   DailyForecast,
 } from './types'
 import { fetchJson } from './resilient-fetch'
+import type { CalVar, PastForecasts } from './calibration'
+import { LEAD_DAY_COUNT } from './calibration'
+import { parseJst } from './time'
 
 const FORECAST_URL = 'https://api.open-meteo.com/v1/forecast'
 const ENSEMBLE_URL = 'https://ensemble-api.open-meteo.com/v1/ensemble'
 const AIR_QUALITY_URL = 'https://air-quality-api.open-meteo.com/v1/air-quality'
 const GEOCODING_URL = 'https://geocoding-api.open-meteo.com/v1/search'
+const PREVIOUS_RUNS_URL = 'https://previous-runs-api.open-meteo.com/v1/forecast'
 
 /**
  * 予報モデル。多モデル合意 (multi-model consensus) は単一モデルを
@@ -38,7 +42,6 @@ const HOURLY_PARAMS = [
   'apparent_temperature',
   'weather_code',
   'pressure_msl',
-  'surface_pressure',
   'precipitation',
   'precipitation_probability',
   'relative_humidity_2m',
@@ -152,7 +155,7 @@ function buildForecastUrl(lat: number, lon: number, modelIds: string): string {
 
 /**
  * マルチモデル予報の取得。
- * 1. 3モデル一括リクエスト
+ * 1. 6モデル一括リクエスト
  * 2. 失敗したら各モデルを個別リクエスト (1モデルの障害が全体を殺さない)
  * 3. 全滅なら throw (呼び出し側がキャッシュへフォールバック)
  */
@@ -405,4 +408,104 @@ export async function searchLocation(query: string): Promise<GeoResult[]> {
     country: r.country,
     admin1: r.admin1,
   }))
+}
+
+/* ── 観測所の座標での予報 (補正値の算出・実測との突き合わせ用) ── */
+
+export interface SiteCoord {
+  latitude: number
+  longitude: number
+  /** 観測所の標高 (m)。指定するとその標高に合わせた気温が返る */
+  elevation?: number
+}
+
+/** 検証する4要素: Open-Meteo の変数名 → アプリ内の要素名 */
+const SITE_PARAMS: { param: string; variable: CalVar }[] = [
+  { param: 'temperature_2m', variable: 'temperature' },
+  { param: 'pressure_msl', variable: 'pressureMsl' },
+  { param: 'relative_humidity_2m', variable: 'humidity' },
+  { param: 'wind_speed_10m', variable: 'windSpeed' },
+]
+
+function coordQuery(coords: SiteCoord[]): string {
+  const elevations = coords.every((c) => c.elevation != null)
+    ? `&elevation=${coords.map((c) => c.elevation).join(',')}`
+    : ''
+  return (
+    `latitude=${coords.map((c) => c.latitude.toFixed(4)).join(',')}` +
+    `&longitude=${coords.map((c) => c.longitude.toFixed(4)).join(',')}` +
+    elevations
+  )
+}
+
+/**
+ * 観測所の座標での6モデル予報 (気温・気圧・湿度・風のみ、過去3日〜明日)。
+ * 複数地点を1リクエストで取る。返り値は coords と同じ順。
+ */
+export async function fetchSiteForecasts(coords: SiteCoord[]): Promise<ModelForecast[][]> {
+  if (coords.length === 0) return []
+  const url =
+    `${FORECAST_URL}?${coordQuery(coords)}` +
+    `&models=${MODELS.map((m) => m.id).join(',')}` +
+    `&hourly=${SITE_PARAMS.map((p) => p.param).join(',')}` +
+    `&past_days=3&forecast_days=2` +
+    `&wind_speed_unit=ms` +
+    `&timezone=Asia%2FTokyo`
+  const data = await fetchJson<ForecastApiResponse | ForecastApiResponse[]>(url, { retries: 1 })
+  // 1地点ならオブジェクト、複数地点なら配列で返る
+  const list = Array.isArray(data) ? data : [data]
+  if (list.length !== coords.length) {
+    throw new Error(`観測所予報の件数が一致しません (${list.length}/${coords.length})`)
+  }
+  return list.map((item) => {
+    const hourly = item.hourly ?? {}
+    const times = (hourly.time as string[] | undefined) ?? []
+    return MODELS.map((m) => ({
+      model: m.label,
+      color: m.color,
+      hourly: parseHourlyPoints(hourly, times, m.id),
+    }))
+  })
+}
+
+/** 過去予報を取る日数 (検証期間と同じ7日) */
+const PREVIOUS_RUNS_PAST_DAYS = 7
+
+/**
+ * 過去の予報 (Previous Runs API): 直近7日の各時刻について、
+ * 「最新の予報」「1日前の予報」…「3日前の予報」を6モデルぶん取る。
+ */
+export async function fetchPreviousRuns(
+  coord: SiteCoord,
+  pastDays: number = PREVIOUS_RUNS_PAST_DAYS
+): Promise<PastForecasts> {
+  const hourlyParams = SITE_PARAMS.flatMap(({ param }) =>
+    Array.from({ length: LEAD_DAY_COUNT }, (_, lead) =>
+      lead === 0 ? param : `${param}_previous_day${lead}`
+    )
+  ).join(',')
+  const url =
+    `${PREVIOUS_RUNS_URL}?${coordQuery([coord])}` +
+    `&models=${MODELS.map((m) => m.id).join(',')}` +
+    `&hourly=${hourlyParams}` +
+    `&past_days=${pastDays}&forecast_days=1` +
+    `&wind_speed_unit=ms` +
+    `&timezone=Asia%2FTokyo`
+  const data = await fetchJson<ForecastApiResponse>(url, { retries: 1, timeoutMs: 20_000 })
+  return parsePreviousRuns(data.hourly ?? {})
+}
+
+export function parsePreviousRuns(hourly: ApiData): PastForecasts {
+  const times = ((hourly.time as string[] | undefined) ?? []).map(parseJst)
+  const values: PastForecasts['values'] = {}
+  for (const m of MODELS) {
+    const perVariable: Partial<Record<CalVar, (number | null)[][]>> = {}
+    for (const { param, variable } of SITE_PARAMS) {
+      perVariable[variable] = Array.from({ length: LEAD_DAY_COUNT }, (_, lead) =>
+        getArray(hourly, `${lead === 0 ? param : `${param}_previous_day${lead}`}_${m.id}`)
+      )
+    }
+    values[m.label] = perVariable
+  }
+  return { times, values }
 }

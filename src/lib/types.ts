@@ -3,6 +3,7 @@ export interface Location {
   name: string
   latitude: number
   longitude: number
+  /** 旧形式の名残 (登録時に決めた最寄り観測所)。今は取得時に要素別に選ぶので使わない */
   amedasStationId?: string
   createdAt: number
 }
@@ -68,7 +69,7 @@ export interface DailyForecast {
 
 /** 各データソースの取得結果 (可用性ステータス表示用) */
 export interface SourceStatus {
-  /** ok=3モデル取得 / partial=一部モデルのみ / error=全滅 */
+  /** ok=全モデル取得 / partial=一部モデルのみ / error=全滅 */
   forecast: 'ok' | 'partial' | 'error'
   ensemble: 'ok' | 'error'
   airQuality: 'ok' | 'error'
@@ -88,6 +89,12 @@ export interface LocationWeather {
   /** true = 全ソース失敗時にキャッシュから復元した古いデータ */
   stale?: boolean
   sources?: SourceStatus
+  /** 予報 (モデル・アンサンブル・大気質) を取得した時刻。実測だけの更新では変わらない */
+  forecastFetchedAt?: number
+  /** 観測所の座標での予報 (補正の計算用。観測所ID → 6モデル) */
+  siteModels?: Record<string, ModelForecast[]>
+  /** 補正の状況 (表示用) */
+  calibration?: CalibrationInfo
 }
 
 export interface GeoSearchResult {
@@ -161,33 +168,27 @@ export interface UmbrellaForecast {
   summary: string
 }
 
-/* ── Forecast verification (accuracy tracking) ── */
+/* ── Forecast verification ── */
 
-/** 予報時点で記録し、実測が入り次第照合するログエントリ */
-export interface ForecastLogEntry {
-  /** `${locationId}|${model}|${targetTime}` */
-  key: string
-  locationId: string
-  model: string
-  /** 予報対象時刻 (ISO) */
-  targetTime: string
-  issuedAt: number
-  predictedTemp: number | null
-  predictedPressure: number | null
-  /** 照合済み実測値 (未照合は null) */
-  observedTemp: number | null
-  observedPressure: number | null
-  verifiedAt: number | null
-}
-
-/** モデルごとの直近検証成績 */
+/** モデルごとの直近7日の検証成績 (1日前の予報と実測の突き合わせ) */
 export interface ModelSkill {
   model: string
   sampleCount: number
   maeTemp: number | null
   maePressure: number | null
-  /** 検証成績から算出した合成重み (全モデル合計1) */
-  weight: number
+  /** 気温を合成するときの重み (全モデル合計1)。未検証は null */
+  weight: number | null
+  /** 気圧を合成するときの重み。未検証は null */
+  weightPressure: number | null
+}
+
+/** 補正に使っている観測所 (表示用) */
+export interface CalibrationInfo {
+  skills: ModelSkill[]
+  /** 気温・湿度・風の観測所 */
+  tempStation: { name: string; distanceKm: number } | null
+  /** 気圧の観測所 */
+  pressureStation: { name: string; distanceKm: number } | null
 }
 
 /* ── Headache personalization ── */
